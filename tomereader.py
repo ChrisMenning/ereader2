@@ -155,7 +155,7 @@ def main():
                             print(f"[MODAL] Bookmark placed at page {reader_controller.current_page}")
                     elif option == "Go to Bookmark" and bookmark_service.has_bookmark():
                         chapter_idx, page_idx = bookmark_service.get_bookmark()
-                        display.init_display()  # Switch to full update mode before showing page
+                        display.ensure_full_mode()  # Switch to full update mode before showing page
                         if selected_book["type"] == "epub":
                             reader_controller.current_chapter_index = chapter_idx
                             reader_controller.load_chapter(chapter_idx)
@@ -180,8 +180,8 @@ def main():
                     modal_selected = 0
                     if in_reader and not in_toc:
                         reader_controller.show_page()
-                    # Restore full refresh mode after modal closes
-                    display.init_display()
+                    # Switch back to full-refresh mode (only reinits hardware if partial was used)
+                    display.ensure_full_mode()
                 last_clk_state = clk_state
                 last_sw_state = sw_state
                 time.sleep(0.01)

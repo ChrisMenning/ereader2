@@ -20,13 +20,14 @@ class EpubReaderController:
         self.pages = []
         self.current_chapter_index = 0
         self.chapter_cache = {}
+        self._chapter_title_cache = {}  # {chapter_index: title_string}
         self._page_cache = {}  # {index: image}
         self._cache_thread = None
         self._cache_start = 0
         self._cache_end = 0
         self.CACHE_SIZE = 50
 
-        # Load all pages for the current chapter
+        # Load only the first chapter — remaining chapters are loaded on demand
         self.pages = self._extract_pages()
         self._cache_end = min(self.CACHE_SIZE, len(self.pages))
         # Load first page synchronously
@@ -35,11 +36,13 @@ class EpubReaderController:
         self._start_cache_thread(self._cache_start, self._cache_end)
 
     def _extract_pages(self):
-        pages = []
-        for item in self.book.get_items_of_type(ITEM_DOCUMENT):
-            text = item.get_content().decode("utf-8", errors="ignore")
-            imgs = self.paginate_html(text)
-            pages.extend(imgs)
+        """Paginate only the first chapter. Subsequent chapters are loaded lazily."""
+        items = [item for item in self.book.get_items_of_type(ITEM_DOCUMENT)]
+        if not items:
+            return [self._render_text_to_image("No content")]
+        text = items[0].get_content().decode("utf-8", errors="ignore")
+        pages = self.paginate_html(text)
+        self.chapter_cache[0] = pages
         return pages if pages else [self._render_text_to_image("No content")]
 
     def _render_text_to_image(self, html):
@@ -59,6 +62,10 @@ class EpubReaderController:
         except OSError:
             font_blockquote = font_normal  # fallback if font not found
         font_table = font_normal
+
+        # Single reusable draw object for all text measurement — avoids creating
+        # a new Image + ImageDraw per word (which was thousands of allocations per chapter)
+        _measure_draw = ImageDraw.Draw(Image.new("1", (1, 1)))
 
         x_margin = 20
         y_margin = 20
@@ -105,7 +112,7 @@ class EpubReaderController:
             if blk.name == "h1":
                 font = font_heading
                 txt = block_text
-                bbox = ImageDraw.Draw(Image.new("1", (1, 1))).textbbox((0, 0), txt, font=font)
+                bbox = _measure_draw.textbbox((0, 0), txt, font=font)
                 h = bbox[3] - bbox[1]
                 if y + h > max_height and lines:
                     flush_page()
@@ -115,7 +122,7 @@ class EpubReaderController:
             elif blk.name in ["h2", "h3"]:
                 font = font_subheading
                 txt = block_text
-                bbox = ImageDraw.Draw(Image.new("1", (1, 1))).textbbox((0, 0), txt, font=font)
+                bbox = _measure_draw.textbbox((0, 0), txt, font=font)
                 h = bbox[3] - bbox[1]
                 if y + h > max_height and lines:
                     flush_page()
@@ -125,7 +132,7 @@ class EpubReaderController:
             elif blk.name == "blockquote":
                 font = font_blockquote
                 txt = block_text
-                bbox = ImageDraw.Draw(Image.new("1", (1, 1))).textbbox((0, 0), txt, font=font)
+                bbox = _measure_draw.textbbox((0, 0), txt, font=font)
                 h = bbox[3] - bbox[1]
                 if y + h > max_height and lines:
                     flush_page()
@@ -136,7 +143,7 @@ class EpubReaderController:
                 # Render table rows as lines
                 for tr in blk.find_all("tr"):
                     row_text = " | ".join(td.get_text(separator=" ", strip=True) for td in tr.find_all("td"))
-                    bbox = ImageDraw.Draw(Image.new("1", (1, 1))).textbbox((0, 0), row_text, font=font_table)
+                    bbox = _measure_draw.textbbox((0, 0), row_text, font=font_table)
                     h = bbox[3] - bbox[1]
                     if y + h > max_height and lines:
                         flush_page()
@@ -151,10 +158,10 @@ class EpubReaderController:
                 line = ""
                 for word in words:
                     test_line = line + " " + word if line else word
-                    bbox = ImageDraw.Draw(Image.new("1", (1, 1))).textbbox((0, 0), test_line, font=font)
+                    bbox = _measure_draw.textbbox((0, 0), test_line, font=font)
                     w = bbox[2] - bbox[0]
                     if w > max_width and line:
-                        bbox_line = ImageDraw.Draw(Image.new("1", (1, 1))).textbbox((0, 0), line, font=font)
+                        bbox_line = _measure_draw.textbbox((0, 0), line, font=font)
                         h_line = bbox_line[3] - bbox_line[1]
                         if y + h_line > max_height and lines:
                             flush_page()
@@ -164,7 +171,7 @@ class EpubReaderController:
                     else:
                         line = test_line
                 if line:
-                    bbox_line = ImageDraw.Draw(Image.new("1", (1, 1))).textbbox((0, 0), line, font=font)
+                    bbox_line = _measure_draw.textbbox((0, 0), line, font=font)
                     h_line = bbox_line[3] - bbox_line[1]
                     if y + h_line > max_height and lines:
                         flush_page()
@@ -203,28 +210,31 @@ class EpubReaderController:
         # If not cached, load synchronously
         if self.current_page not in self._page_cache:
             self._page_cache[self.current_page] = self.pages[self.current_page]
-        # Get book title robustly
+        # Get book title robustly (constant across all pages)
         book_title = ""
         dc_meta = self.book.metadata.get("DC", {})
         if "title" in dc_meta and dc_meta["title"]:
             book_title = dc_meta["title"][0]
         elif hasattr(self.book, "title"):
             book_title = self.book.title
-        # Try to get chapter title from the current chapter's item
-        items = [item for item in self.book.get_items_of_type(ITEM_DOCUMENT)]
-        chapter_title = ""
-        if 0 <= self.current_chapter_index < len(items):
-            soup = BeautifulSoup(items[self.current_chapter_index].get_content(), "html.parser")
-            h1 = soup.find("h1")
-            h2 = soup.find("h2")
-            if h1 and h1.text.strip():
-                chapter_title = h1.text.strip()
-            elif h2 and h2.text.strip():
-                chapter_title = h2.text.strip()
-            else:
-                section = soup.find("section")
-                if section and section.get("title"):
-                    chapter_title = section.get("title")
+        # Chapter title: resolved once per chapter and cached to avoid repeated HTML parsing
+        if self.current_chapter_index not in self._chapter_title_cache:
+            items = [item for item in self.book.get_items_of_type(ITEM_DOCUMENT)]
+            chapter_title = ""
+            if 0 <= self.current_chapter_index < len(items):
+                soup = BeautifulSoup(items[self.current_chapter_index].get_content(), "html.parser")
+                h1 = soup.find("h1")
+                h2 = soup.find("h2")
+                if h1 and h1.text.strip():
+                    chapter_title = h1.text.strip()
+                elif h2 and h2.text.strip():
+                    chapter_title = h2.text.strip()
+                else:
+                    section = soup.find("section")
+                    if section and section.get("title"):
+                        chapter_title = section.get("title")
+            self._chapter_title_cache[self.current_chapter_index] = chapter_title
+        chapter_title = self._chapter_title_cache[self.current_chapter_index]
         self.view.display_page(
             self._page_cache[self.current_page],
             book_title=book_title,
@@ -240,16 +250,14 @@ class EpubReaderController:
             self.show_page()
         else:
             # At last page of chapter, try to advance to next chapter
-            next_chapter = self._find_next_chapter()
-            if next_chapter:
+            if self._find_next_chapter() is not None:
                 print("[DEBUG] At end of chapter, advancing to next chapter.")
-                text = next_chapter.get_content().decode("utf-8", errors="ignore")
-                self.pages = self.paginate_html(text)
+                self.load_chapter(self.current_chapter_index)  # uses cache
                 self.current_page = 0
                 self._page_cache.clear()
                 self._cache_start = 0
                 self._cache_end = min(self.CACHE_SIZE, len(self.pages))
-                self._page_cache[self.current_page] = self.pages[self.current_page]
+                self._page_cache[0] = self.pages[0]
                 self._start_cache_thread(self._cache_start, self._cache_end)
                 self.show_page()
             else:
@@ -261,11 +269,9 @@ class EpubReaderController:
             self.show_page()
         else:
             # At first page of chapter, try to go to previous chapter
-            prev_chapter = self._find_prev_chapter()
-            if prev_chapter:
+            if self._find_prev_chapter() is not None:
                 print("[DEBUG] At first page, returning to previous chapter.")
-                text = prev_chapter.get_content().decode("utf-8", errors="ignore")
-                self.pages = self.paginate_html(text)
+                self.load_chapter(self.current_chapter_index)  # uses cache
                 self.current_page = len(self.pages) - 1
                 self._page_cache.clear()
                 self._cache_start = max(0, self.current_page - self.CACHE_SIZE + 1)

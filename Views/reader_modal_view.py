@@ -84,6 +84,9 @@ class ReaderModalView:
 
         rotated_img = img.rotate(270, expand=True)
         buf = self.display.epd.getbuffer_region(rotated_img)
-        self.display.epd.init_part()
+        # Only switch to partial mode once; avoid hardware reset on every encoder tick
+        if self.display._display_mode != "partial":
+            self.display.epd.init_part()
+            self.display._display_mode = "partial"
         # After rotation, region's top-left is at (y0_aligned, x0_aligned)
         self.display.epd.display_Partial(buf, y0_aligned, x0_aligned, y1_aligned, x1_aligned)
