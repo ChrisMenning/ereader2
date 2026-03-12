@@ -1,17 +1,21 @@
-from PIL import Image
+from PIL import Image, ImageDraw
 
 class CBZReaderView:
     def __init__(self, display):
         self.display = display
 
     def display_page(self, page_image, page_num=None, total_pages=None, cbz_filename=None):
-        self.display.clear_framebuffer()
-        self.display.fb.paste(page_image, (0, 0))
+        # Compose in L-mode so gray levels are preserved all the way to the 4-gray display.
+        # Pasting into the shared 1-bit framebuffer would quantise to black/white immediately.
+        canvas = Image.new("L", (self.display.width, self.display.height), 255)
+        canvas.paste(page_image.convert("L"), (0, 0))
+
+        draw = ImageDraw.Draw(canvas)
 
         # Draw footer
         footer_height = 36
         footer_y = self.display.height - footer_height
-        self.display.draw.rectangle(
+        draw.rectangle(
             [(0, footer_y), (self.display.width, self.display.height)],
             fill=255
         )
@@ -22,11 +26,11 @@ class CBZReaderView:
         if page_num is not None and total_pages is not None:
             footer_text += f" | Page {page_num + 1}/{total_pages}"
 
-        self.display.draw.text(
+        draw.text(
             (20, footer_y + 8),
             footer_text,
             font=self.display.font_title,
             fill=0
         )
 
-        self.display.update_display(mode="1")
+        self.display.display_gray_direct(canvas)

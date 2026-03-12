@@ -95,5 +95,11 @@ class EPaperDisplay:
         elif mode == "4gray":
             self.epd.display_4Gray(self.epd.getbuffer_4Gray(rotated_fb))
 
+    def display_gray_direct(self, img_L):
+        """Display an L-mode grayscale image in 4-gray mode, bypassing the 1-bit framebuffer.
+        Use this for CBZ pages so gray levels are preserved end-to-end."""
+        rotated = img_L.rotate(270, expand=True)
+        self.epd.display_4Gray(self.epd.getbuffer_4Gray(rotated))
+
     def sleep(self):
         self.epd.sleep()
