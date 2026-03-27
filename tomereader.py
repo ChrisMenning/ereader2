@@ -1,5 +1,7 @@
 import os
 import sys
+import json
+import base64
 import threading
 import time
 from PIL import Image
@@ -21,6 +23,8 @@ sys.path.append('/home/mcmudgeon/e-Paper/RaspberryPi_JetsonNano/python/lib')
 
 EBOOKS_DIR = "ebooks"
 THUMB_SIZE = 64
+METADATA_CACHE_FILE = os.path.join(EBOOKS_DIR, ".cache.json")
+INACTIVITY_SLEEP_SECS = 300  # auto-sleep after 5 minutes of no input
 
 
 def extract_cover(book):
@@ -46,8 +50,29 @@ def extract_cover(book):
         return None
 
 
+def _load_ebook_cache():
+    if os.path.exists(METADATA_CACHE_FILE):
+        try:
+            with open(METADATA_CACHE_FILE, "r") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+
+def _save_ebook_cache(cache):
+    try:
+        with open(METADATA_CACHE_FILE, "w") as f:
+            json.dump(cache, f)
+    except Exception:
+        pass
+
+
 def get_ebooks_list():
+    cache = _load_ebook_cache()
     books = []
+    cache_updated = False
+
     for filename in os.listdir(EBOOKS_DIR):
         full = os.path.join(EBOOKS_DIR, filename)
         if not os.path.isfile(full):
@@ -56,33 +81,60 @@ def get_ebooks_list():
         if ext not in ("epub", "cbz"):
             continue
 
-        title = os.path.splitext(filename)[0]
-        # Cover image for EPUB
-        cover = None
-        if ext == "epub":
-            try:
-                book = epub.read_epub(full)
-                if "title" in book.metadata.get("DC", {}):
-                    title = book.metadata["DC"]["title"][0]
-                cover = extract_cover(book)
-                if cover:
-                    cover = cover.resize((THUMB_SIZE, THUMB_SIZE)).convert("L")
-            except:
-                cover = None
-        # Cover image for CBZ (first image in archive)
-        elif ext == "cbz":
-            try:
-                import zipfile
-                with zipfile.ZipFile(full, 'r') as archive:
-                    image_files = sorted([f for f in archive.namelist() if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.gif'))])
-                    if image_files:
-                        with archive.open(image_files[0]) as file:
-                            img = Image.open(file).convert("L")
-                            cover = img.resize((THUMB_SIZE, THUMB_SIZE))
-            except:
-                cover = None
-        if not cover:
-            cover = Image.new("L", (THUMB_SIZE, THUMB_SIZE), 255)
+        mtime = str(os.path.getmtime(full))
+        entry = cache.get(filename)
+        if entry and entry.get("mtime") == mtime:
+            # Use cached metadata — no disk parsing required
+            title = entry["title"]
+            thumb_b64 = entry.get("thumbnail", "")
+            if thumb_b64:
+                try:
+                    cover = Image.open(io.BytesIO(base64.b64decode(thumb_b64))).convert("L")
+                except Exception:
+                    cover = Image.new("L", (THUMB_SIZE, THUMB_SIZE), 255)
+            else:
+                cover = Image.new("L", (THUMB_SIZE, THUMB_SIZE), 255)
+        else:
+            # Parse file and populate cache entry
+            title = os.path.splitext(filename)[0]
+            cover = None
+            if ext == "epub":
+                try:
+                    book = epub.read_epub(full)
+                    dc_titles = book.metadata.get("DC", {}).get("title")
+                    if dc_titles:
+                        title_meta = dc_titles[0]
+                        title = title_meta[0] if isinstance(title_meta, tuple) else title_meta
+                    cover = extract_cover(book)
+                    if cover:
+                        cover = cover.resize((THUMB_SIZE, THUMB_SIZE)).convert("L")
+                except Exception:
+                    cover = None
+            elif ext == "cbz":
+                try:
+                    import zipfile
+                    with zipfile.ZipFile(full, 'r') as archive:
+                        image_files = sorted([
+                            f for f in archive.namelist()
+                            if f.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.gif'))
+                        ])
+                        if image_files:
+                            with archive.open(image_files[0]) as file:
+                                img = Image.open(file).convert("L")
+                                cover = img.resize((THUMB_SIZE, THUMB_SIZE))
+                except Exception:
+                    cover = None
+            if not cover:
+                cover = Image.new("L", (THUMB_SIZE, THUMB_SIZE), 255)
+
+            thumb_buf = io.BytesIO()
+            cover.save(thumb_buf, format="PNG")
+            cache[filename] = {
+                "mtime": mtime,
+                "title": title,
+                "thumbnail": base64.b64encode(thumb_buf.getvalue()).decode("ascii"),
+            }
+            cache_updated = True
 
         books.append({
             "filename": filename,
@@ -91,7 +143,10 @@ def get_ebooks_list():
             "thumbnail": cover,
             "type": ext
         })
-    # Sort books by title (case-insensitive)
+
+    if cache_updated:
+        _save_ebook_cache(cache)
+
     books.sort(key=lambda b: b["title"].lower())
     return books
 
@@ -116,6 +171,9 @@ def main():
     in_modal = False
     modal_selected = 0
     reader_controller = None
+    selected_book = None
+    last_active = time.time()
+    display_asleep = False
 
     def render_library_view():
         library_view.display_library(ebooks, selected_index)
@@ -134,6 +192,25 @@ def main():
             dt_state = GPIO.input(DT)
             sw_state = GPIO.input(SW)
 
+            # Inactivity detection: wake display on any input, sleep on prolonged idle
+            input_now = (clk_state == 0 and last_clk_state == 1) or (sw_state == 0 and last_sw_state == 1)
+            if input_now:
+                last_active = time.time()
+                if display_asleep:
+                    display_asleep = False
+                    display.ensure_full_mode()
+                    if in_reader and reader_controller:
+                        reader_controller.show_page()
+                    else:
+                        render_library_view()
+                    last_clk_state = clk_state
+                    last_sw_state = sw_state
+                    time.sleep(0.05)
+                    continue  # consume this event so wake doesn't also trigger an action
+            elif not display_asleep and time.time() - last_active > INACTIVITY_SLEEP_SECS:
+                display.sleep()
+                display_asleep = True
+
             # Modal navigation
             if in_modal:
                 if clk_state == 0 and last_clk_state == 1:
@@ -148,13 +225,13 @@ def main():
                     print(f"[MODAL] Selected: {option}")
                     if option == "Place Bookmark":
                         if selected_book["type"] == "epub":
-                            bookmark_service.place_bookmark(reader_controller.current_chapter_index, reader_controller.current_page)
+                            bookmark_service.place_bookmark(selected_book["filename"], reader_controller.current_chapter_index, reader_controller.current_page)
                             print(f"[MODAL] Bookmark placed at chapter {reader_controller.current_chapter_index}, page {reader_controller.current_page}")
                         elif selected_book["type"] == "cbz":
-                            bookmark_service.place_bookmark(None, reader_controller.current_page)
+                            bookmark_service.place_bookmark(selected_book["filename"], None, reader_controller.current_page)
                             print(f"[MODAL] Bookmark placed at page {reader_controller.current_page}")
-                    elif option == "Go to Bookmark" and bookmark_service.has_bookmark():
-                        chapter_idx, page_idx = bookmark_service.get_bookmark()
+                    elif option == "Go to Bookmark" and bookmark_service.has_bookmark(selected_book["filename"]):
+                        chapter_idx, page_idx = bookmark_service.get_bookmark(selected_book["filename"])
                         display.ensure_full_mode()  # Switch to full update mode before showing page
                         if selected_book["type"] == "epub":
                             reader_controller.current_chapter_index = chapter_idx
@@ -256,16 +333,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-# When opening a chapter after TOC selection or navigation, use load_chapter:
-# Example for jumping to chapter (update your jump_to_chapter logic):
-def jump_to_chapter(self, href):
-    items = [item for item in self.book.get_items_of_type(ITEM_DOCUMENT)]
-    for idx, item in enumerate(items):
-        if item.get_name().endswith(href):
-            self.current_chapter_index = idx
-            self.load_chapter(idx)
-            self.current_page = 0
-            print(f"[DEBUG] Jumped to chapter: {href}, total pages: {len(self.pages)}")
-            self.show_page()
-            break

@@ -34,14 +34,12 @@ class EpubReaderView:
             fill=0
         )
 
-        self.display.update_display()
+        # Progress bar: thin filled strip at the top edge of the footer
+        if page_num is not None and total_pages and total_pages > 0:
+            bar_width = max(1, int(self.display.width * (page_num + 1) / total_pages))
+            self.display.draw.rectangle(
+                [(0, footer_y), (bar_width, footer_y + 3)],
+                fill=0
+            )
 
-    def show_page(self, book_title, chapter_title):
-        self.view.display_page(
-            self.pages[self.current_page],
-            book_title=book_title,
-            chapter_title=chapter_title,
-            page_num=self.current_page,
-            total_pages=len(self.pages),
-            book_total_pages=self.book_total_pages
-        )
+        self.display.update_display()

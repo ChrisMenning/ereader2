@@ -33,4 +33,12 @@ class CBZReaderView:
             fill=0
         )
 
+        # Progress bar: thin filled strip at the top edge of the footer
+        if page_num is not None and total_pages and total_pages > 0:
+            bar_width = max(1, int(self.display.width * (page_num + 1) / total_pages))
+            draw.rectangle(
+                [(0, footer_y), (bar_width, footer_y + 3)],
+                fill=0
+            )
+
         self.display.display_gray_direct(canvas)

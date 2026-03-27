@@ -6,14 +6,17 @@ from Views.cbz_reader_view import CBZReaderView
 CACHE_SIZE = 50
 
 class CBZReaderController:
-    def __init__(self, display, cbz_path):
+    def __init__(self, display, cbz_path, contrast=2.0):
         self.display = display
         self.cbz_path = cbz_path
+        self.contrast = contrast
         self.view = CBZReaderView(display)
         self.images = []
         self.current_page = 0
         self._load_images()
         self._page_cache = {}
+        self._cache_lock = threading.Lock()
+        self._cache_stop_event = threading.Event()
         self._cache_start = 0
         self._cache_end = min(CACHE_SIZE, self.total_pages)
         self._cache_thread = None
@@ -29,32 +32,41 @@ class CBZReaderController:
             )
         self.total_pages = len(self.image_files)
 
-    def _preload_pages(self, start, end):
-        for i in range(start, end):
-            if 0 <= i < self.total_pages and i not in self._page_cache:
-                self._page_cache[i] = self._get_page_image(i)
-        # Remove pages outside the cache window
-        for k in list(self._page_cache.keys()):
-            if k < start or k >= end:
-                del self._page_cache[k]
+    def _preload_pages(self, start, end, stop_event=None):
+        with zipfile.ZipFile(self.cbz_path, 'r') as archive:
+            for i in range(start, end):
+                if stop_event and stop_event.is_set():
+                    return
+                if 0 <= i < self.total_pages and i not in self._page_cache:
+                    img = self._get_page_image(i, archive)
+                    with self._cache_lock:
+                        self._page_cache[i] = img
+        with self._cache_lock:
+            for k in list(self._page_cache.keys()):
+                if k < start or k >= end:
+                    del self._page_cache[k]
 
     def _start_cache_thread(self, start, end):
         if self._cache_thread and self._cache_thread.is_alive():
-            return  # Already caching
+            self._cache_stop_event.set()  # signal running thread to abort
+        self._cache_stop_event = threading.Event()
+        stop_event = self._cache_stop_event
         def cache_worker():
-            self._preload_pages(start, end)
+            self._preload_pages(start, end, stop_event)
         self._cache_thread = threading.Thread(target=cache_worker, daemon=True)
         self._cache_thread.start()
 
-    def _get_page_image(self, index):
-        with zipfile.ZipFile(self.cbz_path, 'r') as archive:
-            with archive.open(self.image_files[index]) as file:
+    def _get_page_image(self, index, archive=None):
+        own_archive = archive is None
+        arc = archive if archive is not None else zipfile.ZipFile(self.cbz_path, 'r')
+        try:
+            with arc.open(self.image_files[index]) as file:
                 img = Image.open(file).convert("L")
                 if img.width > img.height:
                     img = img.rotate(270, expand=True)
                 img = ImageOps.autocontrast(img)
                 enhancer = ImageEnhance.Contrast(img)
-                img = enhancer.enhance(2.0)
+                img = enhancer.enhance(self.contrast)
                 img_ratio = img.width / img.height
                 disp_ratio = self.display.width / self.display.height
                 if img_ratio > disp_ratio:
@@ -69,6 +81,9 @@ class CBZReaderController:
                 paste_y = (self.display.height - new_height) // 2
                 final_img.paste(img, (paste_x, paste_y))
                 return final_img
+        finally:
+            if own_archive:
+                arc.close()
 
     def show_page(self):
         # Check if current page is outside cache window
@@ -78,7 +93,9 @@ class CBZReaderController:
             self._start_cache_thread(self._cache_start, self._cache_end)
         # If not cached, load synchronously
         if self.current_page not in self._page_cache:
-            self._page_cache[self.current_page] = self._get_page_image(self.current_page)
+            img = self._get_page_image(self.current_page)
+            with self._cache_lock:
+                self._page_cache[self.current_page] = img
         img = self._page_cache[self.current_page]
         self.view.display_page(
             img,
