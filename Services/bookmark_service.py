@@ -4,31 +4,35 @@ import os
 BOOKMARK_FILE = "bookmark.json"
 
 class BookmarkService:
-    def __init__(self):
-        self.bookmark = None
-        self._load_bookmark()
+    """Stores one bookmark per book, keyed by filename."""
 
-    def _load_bookmark(self):
+    def __init__(self):
+        self.bookmarks = {}
+        self._load_bookmarks()
+
+    def _load_bookmarks(self):
         if os.path.exists(BOOKMARK_FILE):
             try:
                 with open(BOOKMARK_FILE, "r") as f:
-                    self.bookmark = tuple(json.load(f))
+                    data = json.load(f)
+                    # Each value is stored as a list; restore as tuple.
+                    self.bookmarks = {k: tuple(v) for k, v in data.items()}
             except Exception:
-                self.bookmark = None
+                self.bookmarks = {}
 
-    def _save_bookmark(self):
+    def _save_bookmarks(self):
         try:
             with open(BOOKMARK_FILE, "w") as f:
-                json.dump(self.bookmark, f)
+                json.dump({k: list(v) for k, v in self.bookmarks.items()}, f)
         except Exception:
             pass
 
-    def place_bookmark(self, chapter_index, page_index):
-        self.bookmark = (chapter_index, page_index)
-        self._save_bookmark()
+    def place_bookmark(self, book_filename, chapter_index, page_index):
+        self.bookmarks[book_filename] = (chapter_index, page_index)
+        self._save_bookmarks()
 
-    def get_bookmark(self):
-        return self.bookmark
+    def get_bookmark(self, book_filename):
+        return self.bookmarks.get(book_filename)
 
-    def has_bookmark(self):
-        return self.bookmark is not None
+    def has_bookmark(self, book_filename):
+        return book_filename in self.bookmarks

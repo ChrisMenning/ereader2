@@ -37,8 +37,12 @@ class EPaperDisplay:
         # Rotate the region to match display orientation
         rotated_img = img.rotate(270, expand=True)
         # After rotation, region's top-left is at (y0, x0_aligned)
+        # Only initialise partial mode once; skip the costly hardware reset on
+        # subsequent encoder ticks while still in the library/modal.
+        if self._display_mode != "partial":
+            self.epd.init_part()
+            self._display_mode = "partial"
         buf = self.epd.getbuffer_region(rotated_img)
-        self.epd.init_part()
         self.epd.display_Partial(buf, y0, x0_aligned, y1, x1_aligned)
 
         # --- ALSO update the main framebuffer (self.fb) ---
@@ -61,11 +65,20 @@ class EPaperDisplay:
         self.font_title = ImageFont.load_default()
         self.fb = Image.new("1", (self.width, self.height), 255)
         self.draw = ImageDraw.Draw(self.fb)
+        self._display_mode = "full"  # tracks whether init_part() has been called
         self.init_display()
 
     def init_display(self):
         self.epd.init()
         self.clear()
+        self._display_mode = "full"
+
+    def ensure_full_mode(self):
+        """Reinitialise for full-refresh mode only if we were in partial mode.
+        Avoids the slow init()+clear() cycle when already in full mode."""
+        if self._display_mode != "full":
+            self.epd.init()
+            self._display_mode = "full"
 
     def clear(self):
         self.fb.paste(255, (0, 0, self.width, self.height))
@@ -81,6 +94,12 @@ class EPaperDisplay:
             self.epd.display(self.epd.getbuffer(rotated_fb))
         elif mode == "4gray":
             self.epd.display_4Gray(self.epd.getbuffer_4Gray(rotated_fb))
+
+    def display_gray_direct(self, img_L):
+        """Display an L-mode grayscale image in 4-gray mode, bypassing the 1-bit framebuffer.
+        Use this for CBZ pages so gray levels are preserved end-to-end."""
+        rotated = img_L.rotate(270, expand=True)
+        self.epd.display_4Gray(self.epd.getbuffer_4Gray(rotated))
 
     def sleep(self):
         self.epd.sleep()
